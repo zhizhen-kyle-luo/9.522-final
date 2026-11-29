@@ -81,8 +81,13 @@ def test_rule_inside_hf_matches_replay(setup):
     # a cheap plain step (plain_ratio 0.3) makes skipping attractive often enough that both skipped and drafting rounds occur
     live_rule = CostAware(0.38, full_info=False, plain_ratio=0.3, explore=0.3)
     replay_rule = CostAware(0.38, full_info=False, plain_ratio=0.3, explore=0.3)
+    all_rounds = []
+    # the third prompt must end by eos inside the budget, and the rule must both skip and draft
+    assert len(logs[2]["gen"]) < MAX_NEW
     for log in logs:
         with use_rule(live_rule):
             text, rounds = hf_rounds(target, drafter, encode(tokenizer, log["prompt"], DEVICE), 20, 0.0)
         assert torch.equal(text, log["gen"])
         assert replay(log, MAX_NEW, replay_rule) == rounds
+        all_rounds.extend(rounds)
+    assert any(d == 0 for d, _ in all_rounds) and any(d > 0 for d, _ in all_rounds)
