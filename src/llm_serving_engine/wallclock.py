@@ -12,7 +12,7 @@ from transformers import AutoTokenizer
 from .cost import sync
 from .gate import seconds, totals
 from .hf_rule import use_rule
-from .logs import DRAFTER, GREEDY, TARGET, encode, load
+from .logs import DRAFTER, GREEDY, TARGET, default_device, encode, load
 from .policies import CostAware, HFRefit
 from .replay import StaticThreshold, replay
 
@@ -44,7 +44,7 @@ def main():
     parser.add_argument("--passes", type=int, default=2)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--out", default="data/wallclock.json")
-    parser.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    parser.add_argument("--device", default=default_device())
     args = parser.parse_args()
 
     logs = [torch.load(p, weights_only=True) for p in sorted(Path(args.logs).glob("*.pt"))][:: args.every]
