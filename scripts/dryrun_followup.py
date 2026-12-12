@@ -19,11 +19,11 @@ def run(target, drafter, ids, max_new, device, cap=20, threshold=0.0, rule=None)
 followup.run = run
 torch.cuda.get_device_name = lambda *a: "stub gpu"
 T = "Qwen/Qwen2.5-3B-Instruct"; N = "Qwen2.5-3B-Instruct"
-for mode in ("skip", "hf", "blocks", "pairs", "ctx"):
+for mode in ("skip", "hf", "blocks", "pairs", "ctx", "order"):
     calls.clear()
     out = tempfile.mktemp(suffix=".json")
     sys.argv = ["followup.py", "--mode", mode, "--target", T, "--logs", f"data/cluster/logs_test/{N}", "--cost", f"data/followup/cost_l40s_{N}.json",
-                "--tune-logs", f"data/cluster/logs/{N}", "--offset", "1" if mode in ("pairs", "ctx") else "0", "--out", out]
+                "--tune-logs", f"data/cluster/logs/{N}", "--offset", "1" if mode in ("pairs", "ctx", "order") else "0", "--out", out]
     followup.main()
     d = json.load(open(out))
     n_pass = len(next(iter(d["raw"].values())))
@@ -50,4 +50,16 @@ for mode in ("skip", "hf", "blocks", "pairs", "ctx"):
                 seq = [labels[i] for i in o]; assert [seq[20 * k] for k in range(4)] == name.split()[1:] and all(len(set(seq[20 * k:20 * k + 20])) == 1 for k in range(4))
         # the router called plain (cap 0) or a threshold rule by the prompt's domain
         print("   router call kinds seen:", sorted({c for c in calls}, key=str)[:8])
+    if mode == "order":
+        s, o = d["streams"], d["orders"]
+        assert s[0] == "shuffled" and len(s) == 13 and all(sorted(x) == list(range(80)) for x in o)
+        assert list(d["raw"]) == ["plain", "threshold", "rule 7", "router", "rule 7 per domain"]
+        for k in range(1, 13, 2):
+            assert (s[k] == "shuffled") != (s[k + 1] == "shuffled"), "a pair is not one block and one shuffled pass"
+            for b in range(4):
+                assert [i for i in o[k] if i // 20 == b] == [i for i in o[k + 1] if i // 20 == b], "a domain's prompt sequence differs within a pair"
+            blk = o[k] if s[k] != "shuffled" else o[k + 1]
+            assert all(len({i // 20 for i in blk[20 * j : 20 * j + 20]}) == 1 for j in range(4)), "block pass is not 4 blocks"
+        assert len({tuple(x) for x in o}) == 13
+        print("   streams:", s)
 print("all modes ran")
