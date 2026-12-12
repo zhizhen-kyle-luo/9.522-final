@@ -5,6 +5,7 @@ hf: splits the gain of hf refit kept across requests into the code path, the car
 blocks: times rule 7 against the offline choices on a drifting stream (one domain after another) and on shuffled streams in the same job
 pairs: repeats blocks on prompts never timed before, as 6 randomised block/shuffled pairs, with a per-domain choice made on development prompts as a further baseline
 ctx: pairs plus rule 7 with one learner per domain, to test whether the block-stream gain is a domain-specific estimate
+order: ctx with both passes of a pair matched: the same prompt sequence within each domain and the same exploration seeds, with a seed of its own per domain learner
 """
 
 import argparse
@@ -95,6 +96,27 @@ def block_order(n, domains, seed):
     return [i for g in groups for i in g]
 
 
+def matched_orders(n, plan, seed):
+    """Pass orders for a warm-up and block/shuffled pairs where a pair differs only in how the domains are interleaved.
+
+    Each pair draws one sequence per domain. Its block pass visits the domains one after another, its shuffled pass
+    interleaves the same 4 sequences uniformly at random, so no learner sees a domain's prompts in a different order.
+    """
+    rng = random.Random(seed)
+    out = [rng.sample(range(n), n)]
+    for pair in zip(plan[1::2], plan[2::2]):
+        groups = [rng.sample(range(b * n // 4, (b + 1) * n // 4), n // 4) for b in range(4)]
+        for domains in pair:
+            if domains is None:
+                slots = [b for b in range(4) for _ in range(n // 4)]
+                rng.shuffle(slots)
+                queues = [iter(g) for g in groups]
+                out.append([next(queues[b]) for b in slots])
+            else:
+                out.append([i for b in domains for i in groups[b]])
+    return out
+
+
 def rules(mode, cost, best_t=None, seed=0, route=None, now=None):
     """One pass's rules: name -> function returning the keyword arguments of `run` for the next prompt.
 
@@ -114,7 +136,7 @@ def rules(mode, cost, best_t=None, seed=0, route=None, now=None):
         skip, no_skip = CostAware(c, full_info=False, plain_ratio=p_ratio, explore=0.02), CostAware(c, full_info=False)
         return {"plain": lambda: dict(cap=0), "threshold": lambda: dict(rule=StaticThreshold(best_t)),
                 "rule 7": lambda: dict(rule=skip), "cost-aware": lambda: dict(rule=no_skip)}
-    if mode in ("pairs", "ctx"):
+    if mode in ("pairs", "ctx", "order"):
         # a new exploration seed per pass, so the 6 pairs are not 6 copies of one random sequence
         skip = CostAware(c, full_info=False, plain_ratio=p_ratio, explore=0.02, seed=seed)
         static = lambda choice: dict(cap=0) if choice == "plain" else dict(rule=StaticThreshold(choice))
@@ -123,6 +145,10 @@ def rules(mode, cost, best_t=None, seed=0, route=None, now=None):
         if mode == "ctx":
             per_domain = defaultdict(lambda: CostAware(c, full_info=False, plain_ratio=p_ratio, explore=0.02, seed=seed))
             out["rule 7 per domain"] = lambda: dict(rule=per_domain[now["domain"]])
+        if mode == "order":
+            # every domain learner explores on its own random sequence, not on a copy of one
+            separate = {d: CostAware(c, full_info=False, plain_ratio=p_ratio, explore=0.02, seed=1000 * (seed + 1) + k) for k, d in enumerate(sorted(route))}
+            out["rule 7 per domain"] = lambda: dict(rule=separate[now["domain"]])
         return out
     live = {e: CostAware(c, full_info=False, plain_ratio=p_ratio, explore=e) for e in (0.02, 0.005, 0.0)}
     out = {"plain": lambda: dict(cap=0), "always skip": lambda: dict(rule=AlwaysSkip())}
@@ -132,7 +158,7 @@ def rules(mode, cost, best_t=None, seed=0, route=None, now=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=["skip", "hf", "blocks", "pairs", "ctx"])
+    parser.add_argument("--mode", required=True, choices=["skip", "hf", "blocks", "pairs", "ctx", "order"])
     parser.add_argument("--target", required=True)
     parser.add_argument("--logs", required=True)
     parser.add_argument("--cost", help="this node's cost file, needed for skip and blocks")
@@ -147,11 +173,11 @@ def main():
     cost = fit(clean_rows(json.load(open(args.cost))["rows"])) if args.mode != "hf" else None
     best_t = tuned = route = None
     now, streams_plan = {}, STREAMS
-    if args.mode in ("blocks", "pairs", "ctx"):
+    if args.mode in ("blocks", "pairs", "ctx", "order"):
         dev = [torch.load(p, weights_only=True) for p in sorted(Path(args.tune_logs).glob("*.pt"))]
         assert len(dev) == 48, f"expected the 48 development logs in {args.tune_logs}, found {len(dev)}"
         _, best_t, tuned = tune(dev, cost, 256)
-    if args.mode in ("pairs", "ctx"):
+    if args.mode in ("pairs", "ctx", "order"):
         streams_plan = paired_streams(0)
         dev_domain = {p: d for d, ps in json.load(open("prompts/gate.json")).items() for p in ps}
         route = {}
@@ -172,7 +198,7 @@ def main():
             return run(target, drafter, ids, 256, "cuda", **cfg)
 
     warm = encode(tokenizer, logs[0]["prompt"], "cuda")
-    blocked = args.mode in ("blocks", "pairs", "ctx")
+    blocked = args.mode in ("blocks", "pairs", "ctx", "order")
     if blocked:
         domain = {p: d for d, ps in json.load(open("prompts/test.json")).items() for p in ps}
         labels = [domain[log["prompt"]] for log in logs]
@@ -191,11 +217,15 @@ def main():
         assert all(len(set(labels[b * len(logs) // 4 : (b + 1) * len(logs) // 4])) == 1 for b in range(4)) and len(set(labels)) == 4, "prompts are not 4 equal domain groups"
         streams = ["shuffled" if d is None else "blocks " + " ".join(labels[b * len(logs) // 4] for b in d) for d in streams_plan]
         pass_orders = [orders(len(logs), k + 1)[k] if d is None else block_order(len(logs), d, k) for k, d in enumerate(streams_plan)]
+        if args.mode == "order":
+            assert len(logs) == 80, f"the order experiment uses 80 prompts, found {len(logs)}"
+            pass_orders = matched_orders(len(logs), streams_plan, 0)
     # other users' cpu jobs share these nodes, and eager decoding at batch 1 waits on the cpu, so record the host's load per pass
     host_load = []
     for p, order in enumerate(pass_orders):
         host_load.append(os.getloadavg()[0])
-        makers = rules(args.mode, cost, best_t, seed=p, route=route, now=now)
+        # in mode order both passes of a pair share their seeds: passes 1-2 are pair 1, 3-4 pair 2
+        makers = rules(args.mode, cost, best_t, seed=(p + 1) // 2 if args.mode == "order" else p, route=route, now=now)
         for j, i in enumerate(order):
             now["domain"] = labels[i] if blocked else None
             ids = encode(tokenizer, logs[i]["prompt"], "cuda")
